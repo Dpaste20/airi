@@ -3,9 +3,18 @@ export const BINARY_NAME = "airi";
 export const PRODUCT_VERSION = "0.1.0";
 export const PRODUCT_TAGLINE = "Local";
 
-export const AIRI_BANNER = [
-  "  ▄▀█ █ █▀█ █",
-  "  █▀█ █ █▀▄ █",
+
+
+/** Splash logo shown on an empty transcript. Centered as a block. */
+export const LOGO: readonly string[] = [
+  "   ███████    ███             ███",
+  " ███▒▒▒▒▒███  ▒▒▒             ▒▒▒",
+  "▒███    ▒███  ████  ████████  ████",
+  "▒███████████ ▒▒███ ▒▒███▒▒███▒▒███",
+  "▒███▒▒▒▒▒███  ▒███  ▒███ ▒▒▒  ▒███",
+  "▒███    ▒███  ▒███  ▒███      ▒███",
+  "█████   █████ █████ █████     █████",
+  "▒▒▒▒▒   ▒▒▒▒▒ ▒▒▒▒▒ ▒▒▒▒▒     ▒▒▒▒▒",
 ];
 
 /**

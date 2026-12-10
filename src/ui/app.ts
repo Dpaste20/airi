@@ -13,12 +13,13 @@ import {
   text,
   Textarea,
   truncate,
+  widthOf,
   wrap,
   type Frame,
   type Key,
 } from "tui";
 import { agentServer } from "tui/agent";
-import { formatAiriError, PRODUCT_NAME } from "../engine/branding.ts";
+import { formatAiriError, LOGO, PRODUCT_NAME } from "../engine/branding.ts";
 import {
   appendSystemNotice,
   applySessionEvent,
@@ -79,10 +80,31 @@ export interface CreateAiriViewOptions {
 }
 
 /**
+ * Draws the logo as one block centered in `rect` (horizontally by its widest
+ * row, vertically with the hint line), so the art's rows stay aligned.
+ * Falls back to just the hint on terminals too small for the logo.
+ */
+function drawSplash(frame: Frame, rect: Frame["rect"], hint: string): void {
+  const logoWidth = Math.max(...LOGO.map((line) => widthOf(line)));
+  const fits = rect.columns >= logoWidth && rect.rows >= LOGO.length + 3;
+  const blockRows = fits ? LOGO.length + 2 : 1;
+  const top = rect.y + Math.max(0, Math.floor((rect.rows - blockRows) / 2));
+
+  if (fits) {
+    const x = rect.x + Math.floor((rect.columns - logoWidth) / 2);
+    LOGO.forEach((line, i) => text(frame, x, top + i, line, frame.theme.primary, rect));
+  }
+
+  const hintText = truncate(hint, rect.columns);
+  const hintX = rect.x + Math.floor((rect.columns - widthOf(hintText)) / 2);
+  text(frame, hintX, top + (fits ? LOGO.length + 1 : 0), hintText, frame.theme.muted, rect);
+}
+
+/**
  * Borderless, high-contrast Airi chat renderer modeled on tui's
  * examples/assistant.ts:
  * - Clean 1-row top bar: bold "airi" on left, "repo · branch · model" right-aligned
- * - Borderless Markdown ScrollArea with stickToEnd
+ * - Borderless Markdown ScrollArea with stickToEnd (centered logo splash while empty)
  * - Elevated dark composer card (paint) with › accent chevron + auto-growing Textarea
  * - Single-row footer with key hints (left), live token/speed metrics (center), fps (right)
  */
@@ -257,9 +279,11 @@ export function createAiriView(options: CreateAiriViewOptions): {
       (root) => Textarea.Field(root, fieldRect),
     );
 
-    // 3. Borderless Markdown Transcript ScrollArea
-    const mdSource = buildTranscriptMarkdown(state);
-    const mdLines = markdown.lines(mdSource, Math.max(10, transcriptRect.columns - 2));
+    // 3. Transcript (or centered logo splash while empty)
+    const showSplash = state.entries.length === 0 && state.tools.length === 0;
+    const mdLines = showSplash
+      ? []
+      : markdown.lines(buildTranscriptMarkdown(state), Math.max(10, transcriptRect.columns - 2));
 
     ScrollArea.Root(
       frame,
@@ -271,6 +295,14 @@ export function createAiriView(options: CreateAiriViewOptions): {
       },
       (area) =>
         ScrollArea.Viewport(area, transcriptRect, (viewport) => {
+          if (showSplash) {
+            drawSplash(
+              frame,
+              transcriptRect,
+              `Ask about ${state.repoLabel}, or type /help for commands.`,
+            );
+            return;
+          }
           drawLines(frame, transcriptRect, mdLines, viewport.api.offset());
         }),
     );
