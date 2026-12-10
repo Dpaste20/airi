@@ -1,0 +1,30 @@
+{
+  "name": "airi",
+  "version": "0.1.0",
+  "description": "Airi — local-first coding and agent workspace built on the Pi SDK and tui",
+  "type": "module",
+  "private": true,
+  "engines": {
+    "node": ">=24.0.0"
+  },
+  "bin": {
+    "airi": "./src/cli.ts"
+  },
+  "scripts": {
+    "start": "node --env-file-if-exists=.env src/cli.ts",
+    "scaffold": "node --env-file-if-exists=.env src/scaffold/minimal.ts",
+    "test": "node --test test/*.test.ts",
+    "typecheck": "tsc --noEmit",
+    "audit:branding": "node scripts/audit-branding.mjs",
+    "build:native:check": "npx scriptc coverage src/ui/app.ts",
+    "build:native:ui": "npx scriptc build src/scaffold/minimal-tui-only.ts -o dist/airi-ui"
+  },
+  "dependencies": {
+    "@earendil-works/pi-coding-agent": "1.7.0",
+    "tui": "latest"
+  },
+  "devDependencies": {
+    "@types/node": "^24.0.0",
+    "typescript": "^5.8.0"
+  }
+}
