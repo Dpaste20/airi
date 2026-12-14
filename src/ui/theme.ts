@@ -28,8 +28,12 @@ export const airiSurfaces: {
   commandAccent: StyleInput;
   pickerSurface: StyleInput;
   pickerSelected: StyleInput;
+  selection: StyleInput;
+  toastSurface: StyleInput;
+  toastBar: StyleInput;
+  toastClose: StyleInput;
 } = {
-  canvas: { bg: "#090c12", fg: "#e2e8f0" },
+  canvas: { fg: "#e2e8f0" },
   composer: { bg: "#12151f", fg: "#f8fafc" },
   composerActive: { bg: "#171a26", fg: "#f8fafc" },
   composerBar: { bg: "#12151f", fg: "#a78bfa" },
@@ -37,26 +41,29 @@ export const airiSurfaces: {
   composerAgent: { bg: "#12151f", fg: "#a78bfa" },
   composerMeta: { bg: "#12151f", fg: "#94a3b8" },
   composerThinking: { bg: "#12151f", fg: "#f59e0b", bold: true },
-  userMessage: { bg: "#141722", fg: "#e2e8f0" },
-  userMessageBar: { bg: "#141722", fg: "#a78bfa" },
-  assistantAgent: { bg: "#090c12", fg: "#a78bfa" },
-  assistantMeta: { bg: "#090c12", fg: "#64748b" },
-  queueBar: { bg: "#141824", fg: "#f59e0b" },
-  keyHint: { fg: "#94a3b8", bg: "#090c12" },
-  keyLabel: { fg: "#475569", bg: "#090c12" },
-  metric: { fg: "#64748b", bg: "#090c12" },
-  commandMenu: { bg: "#0d111a", fg: "#cbd5e1" },
-  commandSelected: { bg: "#1d2435", fg: "#f8fafc" },
-  commandName: { fg: "#c4b5fd", bg: "#0d111a" },
-  commandNameSelected: { fg: "#f8fafc", bg: "#1d2435", bold: true },
-  commandDescription: { fg: "#8b98ab", bg: "#0d111a" },
-  commandDescriptionSelected: { fg: "#cbd5e1", bg: "#1d2435" },
-  commandHint: { fg: "#64748b", bg: "#0d111a" },
-  commandHintSelected: { fg: "#94a3b8", bg: "#1d2435" },
-  commandAccent: { fg: "#a78bfa", bg: "#1d2435", bold: true },
-  pickerSurface: { bg: "#12151f", fg: "#f8fafc" },
-  pickerSelected: { fg: "#090c12", bg: "#a78bfa", bold: true },
-  
+  userMessage: { fg: "#e2e8f0" },
+  userMessageBar: { fg: "#a78bfa" },
+  assistantAgent: { fg: "#a78bfa" },
+  assistantMeta: { fg: "#64748b" },
+  queueBar: { fg: "#f59e0b" },
+  keyHint: { fg: "#94a3b8" },
+  keyLabel: { fg: "#475569" },
+  metric: { fg: "#64748b" },
+  commandMenu: { fg: "#cbd5e1" },
+  commandSelected: { fg: "#f8fafc" },
+  commandName: { fg: "#c4b5fd" },
+  commandNameSelected: { fg: "#f8fafc", bold: true },
+  commandDescription: { fg: "#8b98ab" },
+  commandDescriptionSelected: { fg: "#cbd5e1" },
+  commandHint: { fg: "#64748b" },
+  commandHintSelected: { fg: "#94a3b8" },
+  commandAccent: { fg: "#a78bfa", bold: true },
+  pickerSurface: { fg: "#f8fafc" },
+  pickerSelected: { fg: "#090c12", bold: true },
+  selection: { bg: "#26324d", fg: "#f8fafc" },
+  toastSurface: { fg: "#e2e8f0" },
+  toastBar: { fg: "#38bdf8" },
+  toastClose: { fg: "#64748b" },
 };
 
 export const airiTheme: Theme = {
@@ -68,7 +75,7 @@ export const airiTheme: Theme = {
   muted: { fg: "#64748b" },
   highlight: { fg: "#f59e0b", bold: true },
   selected: { fg: "#090c12", bg: "#a78bfa", bold: true },
-  code: { fg: "#e2e8f0", bg: "#161925" },
+  code: { fg: "#e2e8f0" },
   link: { fg: "#60a5fa" },
   border: { fg: "#1e293b" },
   match: { fg: "#f59e0b", bold: true },

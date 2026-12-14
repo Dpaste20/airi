@@ -470,6 +470,36 @@ function drawTranscriptRows(
 }
 
 /**
+ * Gives cells that were drawn on the terminal's default background (the textarea's value and
+ * placeholder) the composer card's background, so the input box stays solid behind its text.
+ * Only cells whose background is still the default are touched; glyphs and colours are kept.
+ */
+function backfillBackground(frame: Frame, rect: Frame["rect"], bg: Color): void {
+  const { cells, styles } = frame;
+  const next = new Map<number, number>();
+  const styleWithBackground = (id: number): number => {
+    let mapped = next.get(id);
+    if (mapped === undefined) {
+      const fg = styles.foregrounds[id] ?? -1;
+      const color: Color =
+        fg < 0 ? "default" : `#${(fg & 0xffffff).toString(16).padStart(6, "0")}`;
+      mapped = styles.style({ fg: color, bg });
+      next.set(id, mapped);
+    }
+    return mapped;
+  };
+  for (let y = rect.y; y < rect.y + rect.rows; y++) {
+    for (let x = rect.x; x < rect.x + rect.columns; x++) {
+      const at = y * cells.columns + x;
+      const id = cells.styles[at] ?? 0;
+      if ((styles.backgrounds[id] ?? -1) < 0) {
+        cells.styles[at] = styleWithBackground(id);
+      }
+    }
+  }
+}
+
+/**
  * Draws the logo as one block centered in `rect` (horizontally by its widest
  * row, vertically with the hint line), so the art's rows stay aligned.
  * Falls back to just the hint on terminals too small for the logo.
@@ -771,6 +801,7 @@ export function createAiriView(options: CreateAiriViewOptions): {
       },
       (root) => Textarea.Field(root, fieldRect),
     );
+    backfillBackground(frame, fieldRect, composerBg.bg ?? "#12151f");
 
     // Docked active config row inside the composer card (with 1 row of bottom padding)
     const metaY = composerRect.y + composerRect.rows - 2;
@@ -780,7 +811,7 @@ export function createAiriView(options: CreateAiriViewOptions): {
       columns: Math.max(1, composerRect.columns - TRANSCRIPT_INDENT - 2),
       rows: 1,
     };
-    const metaBg: Color = isIdle ? "#12151f" : "#171a26";
+    const metaBg = isIdle ? airiSurfaces.composer.bg : airiSurfaces.composerActive.bg;
     const sepStyle = { ...airiSurfaces.composerMeta, bg: metaBg };
 
     let mx = text(
