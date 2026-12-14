@@ -1,7 +1,15 @@
 import { dateTimeTool } from "./dateTime.ts";
-import { getProcessesTool } from "./getprocesses.ts";
-import { getBatteryTool } from "./getbattery.ts";
+import { getBatteryTool } from "./getBattery.ts";
+import { getProcessesTool } from "./getProcesses.ts";
+import { restartTool } from "./restart.ts";
+import { shutDownTool } from "./shutDown.ts";
+import { sleepTool } from "./sleep.ts";
 
-export { dateTimeTool  , getProcessesTool , getBatteryTool};
-
-export const builtinAiriTools = [dateTimeTool , getProcessesTool , getBatteryTool];
+export const builtinAiriTools = [
+  dateTimeTool,
+  getBatteryTool,
+  getProcessesTool,
+  shutDownTool,
+  restartTool,
+  sleepTool,
+];
