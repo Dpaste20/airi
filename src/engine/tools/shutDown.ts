@@ -1,8 +1,10 @@
 import { defineTool } from "@earendil-works/pi-coding-agent";
 import { execFile } from "node:child_process";
+import { setTimeout as sleep } from "node:timers/promises";
 import { promisify } from "node:util";
 
 const execFileAsync = promisify(execFile);
+const PRE_EXEC_DELAY_MS = 3000;
 
 export const shutDownTool = defineTool({
   name: "shut_down",
@@ -40,6 +42,8 @@ export const shutDownTool = defineTool({
     const delay = Math.max(0, Math.round(params.delaySeconds ?? 0));
 
     try {
+      await sleep(PRE_EXEC_DELAY_MS, undefined, { signal });
+
       if (process.platform === "linux") {
         if (delay > 0) {
           const mins = Math.max(1, Math.ceil(delay / 60));

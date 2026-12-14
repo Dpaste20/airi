@@ -1,8 +1,10 @@
 import { defineTool } from "@earendil-works/pi-coding-agent";
 import { execFile } from "node:child_process";
+import { setTimeout as sleep } from "node:timers/promises";
 import { promisify } from "node:util";
 
 const execFileAsync = promisify(execFile);
+const PRE_EXEC_DELAY_MS = 3000;
 
 export const sleepTool = defineTool({
   name: "sleep",
@@ -34,6 +36,8 @@ export const sleepTool = defineTool({
     }
 
     try {
+      await sleep(PRE_EXEC_DELAY_MS, undefined, { signal });
+
       if (process.platform === "linux") {
         await execFileAsync("systemctl", ["suspend"], { signal });
       } else if (process.platform === "darwin") {
