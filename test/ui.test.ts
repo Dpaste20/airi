@@ -70,7 +70,7 @@ describe("Airi TUI state & headless rendering", () => {
     assert.ok(state.lastDurationMs !== null && state.lastDurationMs >= 1);
   });
 
-  it("renders borderless airi chat header, tool calls, queue bar, and handles Enter + Escape in createTestApp", () => {
+  it("renders borderless airi chat with tool calls, queue bar, and handles Enter + Escape in createTestApp", () => {
     const state = createInitialUiState({
       sessionId: "sess_abcdef01",
       modelLabel: "glm5.3",
@@ -116,7 +116,7 @@ describe("Airi TUI state & headless rendering", () => {
     app.settle();
 
     const screenText = app.screen().join("\n");
-    assert.match(screenText, /airi chat/);
+    assert.match(screenText, /Airi · glm5\.3/);
     assert.match(screenText, /demo · main/);
     assert.match(screenText, /bash/);
     assert.match(screenText, /steer \(1\)/);
@@ -303,6 +303,124 @@ describe("Airi TUI state & headless rendering", () => {
 
     app.press("enter");
     assert.equal(resumed, "/tmp/alpha.jsonl");
+  });
+
+  it("copies text selected with the mouse and shows a copy toast", () => {
+    const state = createInitialUiState({
+      sessionId: "sess_select01",
+      modelLabel: "glm5.3",
+      thinkingLevel: "off",
+      cwd: "/workspace/demo",
+      repoLabel: "demo · main",
+    });
+    state.entries = [
+      { id: "usr_1", role: "user", text: "keep this line" },
+      { id: "ast_1", role: "assistant", text: "Selectable answer text for copying." },
+    ];
+
+    const { view, keys } = createAiriView({
+      state,
+      onSubmit: () => {},
+      onAbort: () => {},
+      onNewSession: () => {},
+      onResumeSession: () => {},
+    });
+    const app = createTestApp({ columns: 90, rows: 30, view, keys, mouse: true });
+    app.settle();
+
+    const start = app.find("Selectable answer text");
+    assert.ok(start);
+    const endX = start.x + "Selectable answer text".length - 1;
+    const report = (code: number, x: number, y: number, end: string) =>
+      `\x1b[<${code};${x + 1};${y + 1}${end}`;
+    app.input(
+      report(0, start.x, start.y, "M") +
+        report(32, endX, start.y, "M") +
+        report(0, endX, start.y, "m"),
+    );
+
+    assert.deepEqual(app.copied(), ["Selectable answer text"]);
+    assert.equal(app.cell(start.x, start.y).bg, "#26324d");
+    assert.match(app.screen().join("\n"), /Copied to clipboard/);
+  });
+
+  it("leaves the clipboard alone for a plain click on the conversation", () => {
+    const state = createInitialUiState({
+      sessionId: "sess_select02",
+      modelLabel: "glm5.3",
+      thinkingLevel: "off",
+      cwd: "/workspace/demo",
+    });
+    state.entries = [{ id: "ast_1", role: "assistant", text: "Just a click." }];
+
+    const { view, keys } = createAiriView({
+      state,
+      onSubmit: () => {},
+      onAbort: () => {},
+      onNewSession: () => {},
+      onResumeSession: () => {},
+    });
+    const app = createTestApp({ columns: 80, rows: 24, view, keys, mouse: true });
+    app.settle();
+
+    const at = app.find("Just a click.");
+    assert.ok(at);
+    app.click(at.x, at.y);
+    assert.deepEqual(app.copied(), []);
+    assert.doesNotMatch(app.screen().join("\n"), /Copied to clipboard/);
+  });
+
+  it("keeps a blank row between the thought/tool summary and the response", () => {
+    const state = createInitialUiState({
+      sessionId: "sess_spacing01",
+      modelLabel: "glm5.3",
+      thinkingLevel: "off",
+      cwd: "/workspace/demo",
+    });
+    state.entries = [
+      {
+        id: "ast_1",
+        role: "assistant",
+        text: "Thought answer.",
+        thinking: "A short thought.",
+        meta: { model: "glm5.3" },
+      },
+      {
+        id: "ast_2",
+        role: "assistant",
+        text: "Tool answer.",
+        tools: [
+          {
+            toolCallId: "t1",
+            toolName: "bash",
+            argsPreview: '{"command":"ps"}',
+            status: "done",
+            outputPreview: "",
+            durationMs: 120,
+          },
+        ],
+        meta: { model: "glm5.3" },
+      },
+    ];
+
+    const { view, keys } = createAiriView({
+      state,
+      onSubmit: () => {},
+      onAbort: () => {},
+      onNewSession: () => {},
+      onResumeSession: () => {},
+    });
+    const app = createTestApp({ columns: 90, rows: 30, view, keys });
+    const lines = app.screen();
+
+    const thought = lines.findIndex((line) => line.includes("1 thought"));
+    const tool = lines.findIndex((line) => line.includes("1 tool"));
+    assert.ok(thought >= 0);
+    assert.ok(tool >= 0);
+    assert.equal((lines[thought + 1] ?? "").trim(), "");
+    assert.match(lines[thought + 2] ?? "", /Thought answer\./);
+    assert.equal((lines[tool + 1] ?? "").trim(), "");
+    assert.match(lines[tool + 2] ?? "", /Tool answer\./);
   });
 
   it("sanitizes upstream error text into Airi branding", () => {

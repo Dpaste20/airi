@@ -1,6 +1,7 @@
 import {
   center,
   createMarkdown,
+  definePrimitive,
   Dialog,
   drawLines,
   inset,
@@ -15,15 +16,17 @@ import {
   truncate,
   widthOf,
   wrap,
+  type Color,
   type Frame,
   type Key,
+  type PrimitiveContext,
+  type RootProps,
 } from "tui";
 import { agentServer } from "tui/agent";
 import { formatAiriError, LOGO, PRODUCT_NAME } from "../engine/branding.ts";
 import {
   appendSystemNotice,
   applySessionEvent,
-  buildTranscriptMarkdown,
   createInitialUiState,
   formatRunMetrics,
   loadSessionHistory,
@@ -41,6 +44,7 @@ import {
   type AiriSlashCommand,
 } from "./commands.ts";
 import { airiSurfaces, airiTheme } from "./theme.ts";
+import { copyToSystemClipboard } from "./clipboard.ts";
 import type {
   AiriSessionEvent,
   AiriSessionStats,
@@ -79,6 +83,392 @@ export interface CreateAiriViewOptions {
   onResumeSession: (sessionPath: string) => void;
 }
 
+type MarkdownRenderer = ReturnType<typeof createMarkdown>;
+type MarkdownLine = ReturnType<MarkdownRenderer["lines"]>[number];
+
+type TranscriptRow =
+  | { kind: "blank" }
+  | { kind: "user-pad" }
+  | { kind: "user-text"; text: string }
+  | { kind: "markdown"; line: MarkdownLine }
+  | { kind: "toggle"; text: string }
+  | { kind: "meta"; agent: string; detail: string };
+
+/** A cell inside the transcript: `row` is absolute (never screen-relative). */
+interface SelectionPoint {
+  row: number;
+  /** Display column within the row's text, from 0 at its first character. */
+  column: number;
+}
+
+interface Selection {
+  anchor: SelectionPoint;
+  focus: SelectionPoint;
+}
+
+/** Where the transcript was last drawn, so mouse cells map back to rows. */
+interface TranscriptLayout {
+  rect: Frame["rect"];
+  offset: number;
+  rows: readonly TranscriptRow[];
+}
+
+const TOAST_MS = 1600;
+
+const EMPTY: Record<string, never> = {};
+
+type TranscriptMouseProps = RootProps & {
+  /** Handles a mouse report over the conversation; true when it took one. */
+  onMouse?: (key: Key) => boolean;
+};
+
+/**
+ * An invisible layer over the conversation that takes mouse reports, so dragging can select
+ * text. The scroll area's viewport is focusable and would otherwise swallow a press before the
+ * app's own `keys` handler sees it.
+ */
+function createTranscriptMouse() {
+  return definePrimitive({
+    name: "transcript-mouse",
+    state: (_context: PrimitiveContext<TranscriptMouseProps>) => EMPTY,
+    api: () => EMPTY,
+    slots: (part, Root) => ({
+      Root,
+      Surface: part("surface", {
+        mouse: (key, surface) => {
+          // Wheel reports belong to the scroll area under this layer.
+          if (key.mouse?.action.startsWith("scroll-")) return false;
+          return surface.props.onMouse?.(key) ?? false;
+        },
+      }),
+    }),
+  });
+}
+
+const TranscriptMouse = createTranscriptMouse();
+
+const TRANSCRIPT_INDENT = 3; // 1 col for left accent bar + 2 cols inner spacing
+
+function buildTranscriptRows(
+  state: AiriUiState,
+  markdown: MarkdownRenderer,
+  totalWidth: number,
+): TranscriptRow[] {
+  const rows: TranscriptRow[] = [];
+  const contentWidth = Math.max(10, totalWidth - TRANSCRIPT_INDENT - 1);
+
+  for (const entry of state.entries) {
+    if (rows.length > 0) {
+      rows.push({ kind: "blank" });
+    }
+
+    if (entry.role === "user") {
+      const wrapped = entry.text
+        .split(/\r?\n/)
+        .flatMap((line) => (line.length > 0 ? wrap(line, contentWidth) : [""]));
+      rows.push({ kind: "user-pad" });
+      for (const line of wrapped) {
+        rows.push({ kind: "user-text", text: line });
+      }
+      rows.push({ kind: "user-pad" });
+      continue;
+    }
+
+    if (entry.role === "assistant") {
+      const tools = entry.tools ?? [];
+      const hasThinking = Boolean(entry.thinking);
+      const hasRunningTool = tools.some((t) => t.status === "running");
+
+      if (tools.length > 0 || hasThinking) {
+        const isExpanded = state.detailsExpanded || hasRunningTool;
+        const summaryParts: string[] = [];
+        if (tools.length > 0) {
+          summaryParts.push(`${tools.length} ${tools.length === 1 ? "tool" : "tools"}`);
+        }
+        if (hasThinking) {
+          summaryParts.push("1 thought");
+        }
+        const icon = isExpanded ? "−" : "+";
+        rows.push({
+          kind: "toggle",
+          text: `${icon} ${summaryParts.join(", ")}  (ctrl+o)`,
+        });
+
+        if (isExpanded) {
+          if (entry.thinking) {
+            const preview =
+              entry.thinking.length > 220
+                ? `${entry.thinking.slice(0, 217)}...`
+                : entry.thinking;
+            for (const line of markdown.lines(`*${preview.replace(/\r?\n/g, " ")}*`, contentWidth)) {
+              rows.push({ kind: "markdown", line });
+            }
+          }
+
+          if (tools.length > 0) {
+            const toolMd = tools
+              .map((tool) => {
+                const statusIcon =
+                  tool.status === "running"
+                    ? "◉"
+                    : tool.status === "error"
+                      ? "✕"
+                      : "✓";
+                const dur = tool.durationMs !== undefined ? ` · ${tool.durationMs}ms` : "";
+                const args = tool.argsPreview ? ` \`${tool.argsPreview}\`` : "";
+                const out = tool.outputPreview ? `\n  > ${tool.outputPreview}` : "";
+                return `- ${statusIcon} **${tool.toolName}**${dur}${args}${out}`;
+              })
+              .join("\n");
+            for (const line of markdown.lines(toolMd, contentWidth)) {
+              rows.push({ kind: "markdown", line });
+            }
+          }
+        }
+      }
+
+      const rawBody = entry.text || (entry.streaming && !hasRunningTool ? "*thinking...*" : "");
+      // Leading newlines in a model's text would add their own blank rows on top of ours.
+      const body = rawBody.replace(/^(?:\r?\n)+/, "");
+      if (body) {
+        // Keep one blank row between the thinking/tool summary and the response.
+        if (tools.length > 0 || hasThinking) {
+          rows.push({ kind: "blank" });
+        }
+        for (const line of markdown.lines(body, contentWidth)) {
+          rows.push({ kind: "markdown", line });
+        }
+      }
+
+      if (entry.meta && !entry.streaming) {
+        const metaParts = [entry.meta.model];
+        if (entry.meta.durationMs !== undefined) {
+          metaParts.push(`${(entry.meta.durationMs / 1000).toFixed(1)}s`);
+        }
+        if (entry.meta.tokensPerSec !== undefined) {
+          metaParts.push(`${entry.meta.tokensPerSec.toFixed(1)} tok/s`);
+        }
+        rows.push({ kind: "blank" });
+        rows.push({
+          kind: "meta",
+          agent: PRODUCT_NAME,
+          detail: metaParts.join(" · "),
+        });
+      }
+      continue;
+    }
+
+    const prefix = entry.error ? "**error**" : "**info**";
+    for (const line of markdown.lines(`${prefix} · ${entry.text}`, contentWidth)) {
+      rows.push({ kind: "markdown", line });
+    }
+  }
+
+  return rows;
+}
+
+/** The plain text of a rendered transcript row, for copying without the styling. */
+function transcriptRowText(row: TranscriptRow): string {
+  switch (row.kind) {
+    case "user-text":
+      return row.text;
+    case "markdown":
+      return row.line.map((span) => span.text).join("");
+    case "toggle":
+      return row.text;
+    case "meta":
+      return row.detail ? `${row.agent} · ${row.detail}` : row.agent;
+    default:
+      return "";
+  }
+}
+
+function orderedSelection(selection: Selection): {
+  start: SelectionPoint;
+  end: SelectionPoint;
+} {
+  const { anchor, focus } = selection;
+  if (
+    anchor.row < focus.row ||
+    (anchor.row === focus.row && anchor.column <= focus.column)
+  ) {
+    return { start: anchor, end: focus };
+  }
+  return { start: focus, end: anchor };
+}
+
+/** The string index whose cell starts at `column`, for slicing a row by display columns. */
+function charIndexAtColumn(text: string, column: number): number {
+  if (column <= 0) return 0;
+  let width = 0;
+  let index = 0;
+  for (const char of text) {
+    if (width >= column) break;
+    width += widthOf(char);
+    index += char.length;
+  }
+  return index;
+}
+
+/** The text between two selection points, one rendered row per line. */
+function selectionText(rows: readonly TranscriptRow[], selection: Selection): string {
+  const { start, end } = orderedSelection(selection);
+  if (start.row === end.row && start.column === end.column) return "";
+
+  const lines: string[] = [];
+  const lastRow = Math.min(end.row, rows.length - 1);
+  for (let rowIndex = Math.max(0, start.row); rowIndex <= lastRow; rowIndex++) {
+    const row = rows[rowIndex];
+    const text = row ? transcriptRowText(row) : "";
+    const lineWidth = widthOf(text);
+    // The cell under each point is part of the selection: the end column is inclusive.
+    const fromColumn = rowIndex === start.row ? Math.min(start.column, lineWidth) : 0;
+    const toColumn = rowIndex === end.row ? Math.min(end.column + 1, lineWidth) : lineWidth;
+    const from = charIndexAtColumn(text, Math.max(0, fromColumn));
+    const to = charIndexAtColumn(text, Math.max(0, toColumn));
+    lines.push(text.slice(from, Math.max(from, to)).replace(/[ \t]+$/u, ""));
+  }
+  return lines.join("\n").replace(/^\n+|\n+$/g, "");
+}
+
+/** Puts the selection colour behind the cells a selection covers. */
+function highlightSelection(
+  frame: Frame,
+  rect: Frame["rect"],
+  rows: readonly TranscriptRow[],
+  offset: number,
+  selection: Selection,
+): void {
+  const { start, end } = orderedSelection(selection);
+  if (start.row === end.row && start.column === end.column) return;
+
+  const contentX = rect.x + TRANSCRIPT_INDENT;
+  const contentWidth = Math.max(0, rect.columns - TRANSCRIPT_INDENT - 1);
+  const style = frame.styles.style(airiSurfaces.selection);
+  const spanning = start.row !== end.row;
+
+  const first = Math.max(offset, start.row);
+  const last = Math.min(offset + rect.rows - 1, end.row, rows.length - 1);
+  for (let rowIndex = first; rowIndex <= last; rowIndex++) {
+    const row = rows[rowIndex];
+    if (!row) continue;
+    const lineWidth = widthOf(transcriptRowText(row));
+    const paddingRow = spanning && (row.kind === "blank" || row.kind === "user-pad");
+    let from = rowIndex === start.row ? start.column : 0;
+    // The end cell is part of the selection, so its column is inclusive.
+    let to = rowIndex === end.row ? end.column + 1 : lineWidth;
+    if (paddingRow) {
+      from = 0;
+      to = contentWidth;
+    }
+    from = Math.max(0, Math.min(from, contentWidth));
+    to = Math.max(from, Math.min(to, contentWidth));
+
+    const y = rect.y + (rowIndex - offset);
+    if (y < rect.y || y >= rect.y + rect.rows) continue;
+    for (let column = from; column < to; column++) {
+      const x = contentX + column;
+      if (x < rect.x || x >= rect.x + rect.columns) continue;
+      frame.cells.styles[y * frame.cells.columns + x] = style;
+    }
+  }
+}
+
+/** A small floating acknowledgement, like the one OpenCode shows after a copy. */
+function drawToast(frame: Frame, message: string): Frame["rect"] {
+  const label = `✓ ${message}`;
+  const width = Math.min(frame.rect.columns, widthOf(label) + 6);
+  if (width < 8) return { x: frame.rect.x, y: frame.rect.y, columns: 0, rows: 0 };
+  const height = 3;
+  const x = Math.max(frame.rect.x, frame.rect.x + frame.rect.columns - width - 2);
+  const y = Math.max(frame.rect.y, frame.rect.y + 1);
+  const rect = { x, y, columns: width, rows: height };
+
+  paint(frame, rect, airiSurfaces.toastSurface);
+
+  const rule = "─".repeat(Math.max(0, width - 2));
+  text(frame, x, y, `╭${rule}╮`, airiSurfaces.toastBar, rect);
+  text(frame, x, y + height - 1, `╰${rule}╯`, airiSurfaces.toastBar, rect);
+  for (let row = 1; row < height - 1; row++) {
+    text(frame, x, y + row, "│", airiSurfaces.toastBar, rect);
+    text(frame, x + width - 1, y + row, "│", airiSurfaces.toastBar, rect);
+  }
+  text(
+    frame,
+    x + 2,
+    y + 1,
+    truncate(label, Math.max(0, width - 6)),
+    airiSurfaces.toastSurface,
+    rect,
+  );
+  text(frame, x + width - 3, y + 1, "✕", airiSurfaces.toastClose, rect);
+  return rect;
+}
+
+function drawTranscriptRows(
+  frame: Frame,
+  rect: Frame["rect"],
+  rows: readonly TranscriptRow[],
+  offset: number,
+): void {
+  const contentWidth = Math.max(10, rect.columns - TRANSCRIPT_INDENT - 1);
+  const visible = rows.slice(offset, offset + rect.rows);
+
+  visible.forEach((row, index) => {
+    const y = rect.y + index;
+    const rowRect = { x: rect.x, y, columns: rect.columns, rows: 1 };
+
+    if (row.kind === "blank") {
+      return;
+    }
+
+    if (row.kind === "user-pad" || row.kind === "user-text") {
+      paint(frame, rowRect, airiSurfaces.userMessage);
+      text(frame, rect.x, y, "┃", airiSurfaces.userMessageBar, rowRect);
+      if (row.kind === "user-text") {
+        text(frame, rect.x + TRANSCRIPT_INDENT, y, row.text, airiSurfaces.userMessage, rowRect);
+      }
+      return;
+    }
+
+    if (row.kind === "toggle") {
+      text(
+        frame,
+        rect.x + TRANSCRIPT_INDENT,
+        y,
+        truncate(row.text, contentWidth),
+        airiSurfaces.assistantMeta,
+        rowRect,
+      );
+      return;
+    }
+
+    if (row.kind === "meta") {
+      const startX = rect.x + TRANSCRIPT_INDENT;
+      const afterAgent = text(frame, startX, y, row.agent, airiSurfaces.assistantAgent, rowRect);
+      const remaining = Math.max(0, contentWidth - (afterAgent - startX));
+      if (remaining > 3 && row.detail) {
+        text(
+          frame,
+          afterAgent,
+          y,
+          truncate(` · ${row.detail}`, remaining),
+          airiSurfaces.assistantMeta,
+          rowRect,
+        );
+      }
+      return;
+    }
+
+    drawLines(
+      frame,
+      { x: rect.x + TRANSCRIPT_INDENT, y, columns: contentWidth, rows: 1 },
+      [row.line],
+      0,
+    );
+  });
+}
+
 /**
  * Draws the logo as one block centered in `rect` (horizontally by its widest
  * row, vertically with the hint line), so the art's rows stay aligned.
@@ -101,22 +491,155 @@ function drawSplash(frame: Frame, rect: Frame["rect"], hint: string): void {
 }
 
 /**
- * Borderless, high-contrast Airi chat renderer modeled on tui's
- * examples/assistant.ts:
- * - Clean 1-row top bar: bold "airi" on left, "repo · branch · model" right-aligned
- * - Borderless Markdown ScrollArea with stickToEnd (centered logo splash while empty)
- * - Elevated dark composer card (paint) with › accent chevron + auto-growing Textarea
- * - Single-row footer with key hints (left), live token/speed metrics (center), fps (right)
+ * Borderless, OpenCode-inspired Airi chat renderer:
+ * - Full-height Markdown ScrollArea with collapsible per-turn thinking/tool blocks
+ * - Elevated composer card with left accent bar + docked active model/thinking config
+ * - Single-row footer with key hints (left), live streaming metrics (center), repo (right)
  */
 export function createAiriView(options: CreateAiriViewOptions): {
   view: (frame: Frame) => void;
-  keys: (key: Key) => boolean;
+  keys: (key: Key, frame: Frame) => boolean;
 } {
   const { state, onSubmit, onAbort, onNewSession, onResumeSession } = options;
   let markdown: ReturnType<typeof createMarkdown> | null = null;
+  /** Where the transcript was drawn last frame, for turning mouse cells into rows. */
+  let layout: TranscriptLayout | null = null;
+  /** The current text selection, kept visible until the next click. */
+  let selection: Selection | null = null;
+  let draggingSelection = false;
+  let selectionMoved = false;
+  let toastMessage = "";
+  let toastUntil = 0;
+  let toastTimer: ReturnType<typeof setTimeout> | null = null;
+  /** Where the toast was drawn, so a click on its ✕ can dismiss it. */
+  let toastBounds: Frame["rect"] | null = null;
+
+  /** Reads the layout without the flow analysis of `layout`'s own null reset. */
+  function currentLayout(): TranscriptLayout | null {
+    return layout;
+  }
+
+  function showToast(frame: Frame, message: string): void {
+    toastMessage = message;
+    toastUntil = Date.now() + TOAST_MS;
+    if (toastTimer) clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => {
+      toastTimer = null;
+      toastMessage = "";
+      toastUntil = 0;
+      frame.redraw();
+    }, TOAST_MS);
+    toastTimer.unref?.();
+  }
+
+  function transcriptPoint(x: number, y: number, clampToView: boolean): SelectionPoint | null {
+    if (!layout || layout.rows.length === 0) return null;
+    const { rect, rows, offset } = layout;
+    let localY = y - rect.y;
+    let column = x - (rect.x + TRANSCRIPT_INDENT);
+    if (clampToView) {
+      localY = Math.max(0, Math.min(rect.rows - 1, localY));
+      column = Math.max(
+        0,
+        Math.min(Math.max(0, rect.columns - TRANSCRIPT_INDENT - 1), column),
+      );
+    } else if (localY < 0 || localY >= rect.rows) {
+      return null;
+    }
+    if (!Number.isFinite(column)) return null;
+    return {
+      row: Math.max(0, Math.min(rows.length - 1, offset + localY)),
+      column: Math.max(0, column),
+    };
+  }
+
+  function handleMouse(key: Key, frame: Frame): boolean {
+    const mouse = key.mouse;
+    if (!mouse || !layout) return false;
+    if (mouse.action.startsWith("scroll-")) return false;
+    if (mouse.button === "middle" || mouse.button === "right") return false;
+
+    const { rect } = layout;
+    const insideTranscript =
+      mouse.x >= rect.x &&
+      mouse.x < rect.x + rect.columns &&
+      mouse.y >= rect.y &&
+      mouse.y < rect.y + rect.rows;
+
+    if (mouse.action === "press") {
+      if (mouse.button !== "left") return false;
+      // The toast's ✕ dismisses it instead of selecting under it.
+      if (
+        toastBounds &&
+        toastMessage &&
+        mouse.x >= toastBounds.x &&
+        mouse.x < toastBounds.x + toastBounds.columns &&
+        mouse.y >= toastBounds.y &&
+        mouse.y < toastBounds.y + toastBounds.rows
+      ) {
+        toastMessage = "";
+        toastUntil = 0;
+        toastBounds = null;
+        if (toastTimer) {
+          clearTimeout(toastTimer);
+          toastTimer = null;
+        }
+        frame.redraw();
+        return true;
+      }
+      if (!insideTranscript) return false;
+      const point = transcriptPoint(mouse.x, mouse.y, false);
+      if (!point) return false;
+      selection = { anchor: point, focus: { ...point } };
+      draggingSelection = true;
+      selectionMoved = false;
+      frame.redraw();
+      return true;
+    }
+
+    if (!draggingSelection) return false;
+
+    if (mouse.action === "drag" || mouse.action === "move") {
+      const point = transcriptPoint(mouse.x, mouse.y, true);
+      if (point && selection) {
+        if (point.row !== selection.anchor.row || point.column !== selection.anchor.column) {
+          selectionMoved = true;
+        }
+        selection.focus = point;
+      }
+      frame.redraw();
+      return true;
+    }
+
+    if (mouse.action === "release") {
+      draggingSelection = false;
+      const point = transcriptPoint(mouse.x, mouse.y, true);
+      if (point && selection) {
+        if (point.row !== selection.anchor.row || point.column !== selection.anchor.column) {
+          selectionMoved = true;
+        }
+        selection.focus = point;
+      }
+      const text =
+        selection && selectionMoved ? selectionText(layout.rows, selection) : "";
+      if (text.trim()) {
+        frame.copy(text);
+        void copyToSystemClipboard(text);
+        showToast(frame, "Copied to clipboard");
+      } else {
+        selection = null;
+      }
+      frame.redraw();
+      return true;
+    }
+
+    return false;
+  }
+
 
   function view(frame: Frame): void {
     markdown ??= createMarkdown(frame.styles, frame.theme);
+    layout = null;
 
     // 0. Deep obsidian canvas fill
     paint(frame, frame.rect, airiSurfaces.canvas);
@@ -132,10 +655,7 @@ export function createAiriView(options: CreateAiriViewOptions): {
     const commandMatches: readonly AiriSlashCommand[] = commandMenuVisible
       ? matchSlashCommands(state.draft)
       : [];
-    const maxCommandRows = Math.max(
-      1,
-      Math.min(9, contentRect.rows - 8),
-    );
+    const maxCommandRows = Math.max(1, Math.min(9, contentRect.rows - 8));
     const commandRows = commandMenuVisible
       ? Math.min(Math.max(1, commandMatches.length), maxCommandRows)
       : 0;
@@ -154,21 +674,19 @@ export function createAiriView(options: CreateAiriViewOptions): {
     const hasQueue = state.steeringQueue.length > 0 || state.followUpQueue.length > 0;
     const queueRows = hasQueue ? 1 : 0;
 
-    // Grow the composer vertically with wrapped draft text (1..5 inner rows + 2 padding rows)
-    const inputCols = Math.max(12, contentRect.columns - 6);
+    // Grow the composer vertically: 1 top pad + 1..5 input rows + 1 gap + 1 meta row + 1 bottom pad
+    const inputCols = Math.max(12, contentRect.columns - TRANSCRIPT_INDENT - 2);
     const wrappedDraftLines = state.draft
       ? state.draft
           .split(/\r?\n/)
           .reduce((acc, line) => acc + Math.max(1, wrap(line, inputCols).length), 0)
       : 1;
     const composerInnerRows = Math.min(5, Math.max(1, wrappedDraftLines));
-    const composerRows = composerInnerRows + 2;
+    const composerRows = composerInnerRows + 4;
 
-    // Layout: Header (1), Gap (1), Transcript (flex), Gap (1), Queue (0|1),
-    // Command palette (0..7), Composer (3..7), Gap (1), Footer (1)
+    // Layout: Transcript (flex), Gap (1), Queue (0|1), Command palette (0..9),
+    // Composer (5..9), Gap (1), Footer (1)
     const [
-      headerRect,
-      _topGap,
       transcriptRect,
       _midGap,
       queueRect,
@@ -177,8 +695,6 @@ export function createAiriView(options: CreateAiriViewOptions): {
       _bottomGap,
       footerRect,
     ] = split(contentRect, "rows", [
-      1,
-      1,
       -1,
       1,
       queueRows,
@@ -188,50 +704,28 @@ export function createAiriView(options: CreateAiriViewOptions): {
       1,
     ]);
 
-    // 1. Minimal 1-row top bar: "airi" on left, "repo · branch · model" right-aligned
-    const brandTitle = state.sessionName
-      ? `${PRODUCT_NAME.toLowerCase()} · ${state.sessionName}`
-      : state.phase === "idle"
-        ? `${PRODUCT_NAME.toLowerCase()} chat`
-        : `${PRODUCT_NAME.toLowerCase()} chat  ·  ${state.statusDetail.toLowerCase()}`;
-    text(
-      frame,
-      headerRect.x,
-      headerRect.y,
-      truncate(brandTitle, Math.max(8, Math.floor(headerRect.columns * 0.55))),
-      frame.theme.heading,
-      headerRect,
-    );
-
-    const rightMeta = [
-      state.repoLabel,
-      state.modelLabel,
-      state.thinkingLevel !== "off" ? `thinking:${state.thinkingLevel}` : "",
-    ]
-      .filter(Boolean)
-      .join(" · ");
-    const rightTruncated = truncate(rightMeta, Math.max(8, Math.floor(headerRect.columns * 0.45)));
-    const rightX = Math.max(headerRect.x, headerRect.x + headerRect.columns - rightTruncated.length);
-    text(frame, rightX, headerRect.y, rightTruncated, frame.theme.muted, headerRect);
-
-    // 2. Elevated Composer Card (DRAWN BEFORE ScrollArea so Textarea takes initial focus)
-    const composerBg = state.phase === "idle" ? airiSurfaces.composer : airiSurfaces.composerActive;
+    // 1. Elevated Composer Card (DRAWN BEFORE ScrollArea so Textarea takes initial focus)
+    const isIdle = state.phase === "idle";
+    const composerBg = isIdle ? airiSurfaces.composer : airiSurfaces.composerActive;
+    const composerBarStyle = isIdle ? airiSurfaces.composerBar : airiSurfaces.composerBarActive;
     paint(frame, composerRect, composerBg);
 
-    const composerInner =
-      composerRect.columns >= 8 && composerRect.rows >= 3
-        ? inset(composerRect, [1, 2])
-        : composerRect;
-    const [chevronRect, fieldRect] = split(composerInner, "columns", [2, -1]);
+    for (let dy = 0; dy < composerRect.rows; dy++) {
+      const y = composerRect.y + dy;
+      text(frame, composerRect.x, y, "┃", composerBarStyle, {
+        x: composerRect.x,
+        y,
+        columns: 1,
+        rows: 1,
+      });
+    }
 
-    text(
-      frame,
-      chevronRect.x,
-      chevronRect.y,
-      "›",
-      state.phase === "idle" ? frame.theme.primary : frame.theme.highlight,
-      chevronRect,
-    );
+    const fieldRect = {
+      x: composerRect.x + TRANSCRIPT_INDENT,
+      y: composerRect.y + 1,
+      columns: Math.max(1, composerRect.columns - TRANSCRIPT_INDENT - 2),
+      rows: composerInnerRows,
+    };
 
     Textarea.Root(
       frame,
@@ -239,10 +733,9 @@ export function createAiriView(options: CreateAiriViewOptions): {
         id: "airi-composer",
         label: "Prompt",
         value: state.draft,
-        placeholder:
-          state.phase === "idle"
-            ? `Ask ${PRODUCT_NAME} ...`
-            : "Type to steer (Enter) or queue follow-up (Alt+Enter)...",
+        placeholder: isIdle
+          ? `Ask ${PRODUCT_NAME} ...`
+          : "Type to steer (Enter) or queue follow-up (Alt+Enter)...",
         onValueChange: (value: string) => {
           state.draft = value;
           state.commandMenuIndex = 0;
@@ -279,22 +772,57 @@ export function createAiriView(options: CreateAiriViewOptions): {
       (root) => Textarea.Field(root, fieldRect),
     );
 
-    // 3. Transcript (or centered logo splash while empty)
+    // Docked active config row inside the composer card (with 1 row of bottom padding)
+    const metaY = composerRect.y + composerRect.rows - 2;
+    const metaRowRect = {
+      x: composerRect.x + TRANSCRIPT_INDENT,
+      y: metaY,
+      columns: Math.max(1, composerRect.columns - TRANSCRIPT_INDENT - 2),
+      rows: 1,
+    };
+    const metaBg: Color = isIdle ? "#12151f" : "#171a26";
+    const sepStyle = { ...airiSurfaces.composerMeta, bg: metaBg };
+
+    let mx = text(
+      frame,
+      metaRowRect.x,
+      metaY,
+      PRODUCT_NAME,
+      { ...airiSurfaces.composerAgent, bg: metaBg },
+      metaRowRect,
+    );
+    mx = text(frame, mx, metaY, " · ", sepStyle, metaRowRect);
+    mx = text(frame, mx, metaY, state.modelLabel, sepStyle, metaRowRect);
+    if (state.thinkingLevel !== "off") {
+      mx = text(frame, mx, metaY, " · ", sepStyle, metaRowRect);
+      text(
+        frame,
+        mx,
+        metaY,
+        state.thinkingLevel,
+        { ...airiSurfaces.composerThinking, bg: metaBg },
+        metaRowRect,
+      );
+    }
+
+    // 2. Transcript (or centered logo splash while empty)
     const showSplash = state.entries.length === 0 && state.tools.length === 0;
-    const mdLines = showSplash
+    const transcriptRows = showSplash
       ? []
-      : markdown.lines(buildTranscriptMarkdown(state), Math.max(10, transcriptRect.columns - 2));
+      : buildTranscriptRows(state, markdown, transcriptRect.columns);
 
     ScrollArea.Root(
       frame,
       {
         id: "airi-transcript",
         label: "Conversation",
-        total: mdLines.length,
+        total: transcriptRows.length,
         stickToEnd: true,
       },
       (area) =>
         ScrollArea.Viewport(area, transcriptRect, (viewport) => {
+          const offset = viewport.api.offset();
+          layout = { rect: transcriptRect, offset, rows: transcriptRows };
           if (showSplash) {
             drawSplash(
               frame,
@@ -303,11 +831,27 @@ export function createAiriView(options: CreateAiriViewOptions): {
             );
             return;
           }
-          drawLines(frame, transcriptRect, mdLines, viewport.api.offset());
+          drawTranscriptRows(frame, transcriptRect, transcriptRows, offset);
         }),
     );
 
-    // 4. Optional queue bar above composer when messages are queued
+    const drawnLayout = currentLayout();
+    if (!showSplash && selection && drawnLayout) {
+      highlightSelection(frame, drawnLayout.rect, drawnLayout.rows, drawnLayout.offset, selection);
+    }
+
+    // Invisible layer: drag over the conversation to select and copy its text. It covers the
+    // whole frame so a drag that leaves the transcript still reaches it.
+    TranscriptMouse.Root(
+      frame,
+      {
+        id: "airi-transcript-mouse",
+        onMouse: (key) => handleMouse(key, frame),
+      },
+      (root) => TranscriptMouse.Surface(root, frame.rect),
+    );
+
+    // 3. Optional queue bar above composer when messages are queued
     if (hasQueue && queueRect.rows > 0) {
       paint(frame, queueRect, airiSurfaces.queueBar);
       const parts: string[] = [];
@@ -327,7 +871,7 @@ export function createAiriView(options: CreateAiriViewOptions): {
       );
     }
 
-    // 5. Slash-command palette directly above the composer
+    // 4. Slash-command palette directly above the composer
     if (commandMenuVisible && commandRect.rows > 0) {
       paint(frame, commandRect, airiSurfaces.commandMenu);
       if (commandMatches.length === 0) {
@@ -346,7 +890,8 @@ export function createAiriView(options: CreateAiriViewOptions): {
         );
         const labelWidth = Math.max(
           ...commandMatches.map(
-            (command) => command.name.length + (command.argumentHint ? command.argumentHint.length + 1 : 0),
+            (command) =>
+              command.name.length + (command.argumentHint ? command.argumentHint.length + 1 : 0),
           ),
         );
         visibleMatches.forEach((command, offset) => {
@@ -401,42 +946,47 @@ export function createAiriView(options: CreateAiriViewOptions): {
       }
     }
 
-    // 6. Minimal 1-row footer: hints (left), live token metrics (center), fps (right)
+    // 5. Minimal 1-row footer: hints (left), live metrics while streaming (center), repo (right)
     const hints = commandMenuVisible
       ? "↑↓ select   enter complete   esc close"
-      : state.phase === "idle"
-        ? "enter send   ctrl+n new   ctrl+c quit"
+      : isIdle
+        ? "enter send   ctrl+o details   ctrl+n new   ctrl+c quit"
         : "enter steer   alt+enter follow-up   esc abort";
     text(
       frame,
       footerRect.x,
       footerRect.y,
-      truncate(hints, Math.max(8, Math.floor(footerRect.columns * 0.45))),
+      truncate(hints, Math.max(8, Math.floor(footerRect.columns * 0.5))),
       airiSurfaces.keyHint,
       footerRect,
     );
 
-    const metrics = formatRunMetrics(state);
-    if (metrics && footerRect.columns >= 50) {
-      const centerX = Math.max(
-        footerRect.x + Math.min(hints.length + 3, Math.floor(footerRect.columns * 0.45)),
-        footerRect.x + Math.floor((footerRect.columns - metrics.length) / 2),
-      );
-      text(
-        frame,
-        centerX,
-        footerRect.y,
-        truncate(metrics, Math.max(0, footerRect.columns - (centerX - footerRect.x) - 10)),
-        airiSurfaces.metric,
-        footerRect,
-      );
+    if (!isIdle && footerRect.columns >= 50) {
+      const liveMetrics = formatRunMetrics(state);
+      if (liveMetrics) {
+        const centerX = Math.max(
+          footerRect.x + Math.min(hints.length + 3, Math.floor(footerRect.columns * 0.5)),
+          footerRect.x + Math.floor((footerRect.columns - liveMetrics.length) / 2),
+        );
+        text(
+          frame,
+          centerX,
+          footerRect.y,
+          truncate(liveMetrics, Math.max(0, footerRect.columns - (centerX - footerRect.x) - 16)),
+          airiSurfaces.metric,
+          footerRect,
+        );
+      }
     }
 
-    const rightStatus = frame.fps > 0 ? `${Math.round(frame.fps)} fps` : state.phase;
-    const fpsX = Math.max(footerRect.x, footerRect.x + footerRect.columns - rightStatus.length);
-    text(frame, fpsX, footerRect.y, rightStatus, airiSurfaces.metric, footerRect);
+    const rightLabel = state.sessionName
+      ? `${state.repoLabel} · ${state.sessionName}`
+      : state.repoLabel;
+    const rightTruncated = truncate(rightLabel, Math.max(8, Math.floor(footerRect.columns * 0.35)));
+    const rightX = Math.max(footerRect.x, footerRect.x + footerRect.columns - rightTruncated.length);
+    text(frame, rightX, footerRect.y, rightTruncated, airiSurfaces.metric, footerRect);
 
-    // 7. /resume session picker, drawn last so it sits over the chat
+    // 6. /resume session picker, drawn last so it sits over the chat
     if (state.sessionPicker) {
       const picker = state.sessionPicker;
       const pickerWidth = Math.min(84, Math.max(36, frame.rect.columns - 4));
@@ -499,9 +1049,20 @@ export function createAiriView(options: CreateAiriViewOptions): {
           }),
       );
     }
+
+    // 7. Copy acknowledgement, over everything else
+    if (toastMessage && Date.now() < toastUntil) {
+      toastBounds = drawToast(frame, toastMessage);
+    } else {
+      toastBounds = null;
+    }
   }
 
-  function keys(key: Key): boolean {
+  function keys(key: Key, frame: Frame): boolean {
+    if (key.mouse) {
+      return handleMouse(key, frame);
+    }
+
     const menuQuery = getSlashCommandQuery(state.draft);
     const menuOpen = !state.commandMenuDismissed && menuQuery !== null;
     if (menuOpen) {
@@ -527,7 +1088,17 @@ export function createAiriView(options: CreateAiriViewOptions): {
         onAbort();
         return true;
       }
+      if (selection) {
+        selection = null;
+        return true;
+      }
       return false;
+    }
+
+    if (matchesShortcut(key, "ctrl+o")) {
+      state.detailsExpanded = !state.detailsExpanded;
+      state.revision++;
+      return true;
     }
 
     if (matchesShortcut(key, "alt+enter")) {
@@ -666,7 +1237,7 @@ export function startAiriTui(options: StartAiriTuiOptions): void {
       case "help": {
         appendSystemNotice(
           state,
-          `${formatSlashCommandsHelp()}\n\nKeys: Enter (send/steer), Alt+Enter (follow-up), Esc (abort), Ctrl+N (new session).`,
+          `${formatSlashCommandsHelp()}\n\nKeys: Enter (send/steer), Alt+Enter (follow-up), Ctrl+O (toggle tools/thoughts), Esc (abort), Ctrl+N (new session).`,
         );
         redrawApp();
         return true;

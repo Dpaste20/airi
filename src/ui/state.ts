@@ -6,13 +6,21 @@ import type {
   ToolResultPayload,
 } from "../engine/events.ts";
 
+export interface TranscriptMeta {
+  model: string;
+  durationMs?: number;
+  tokensPerSec?: number;
+}
+
 export interface TranscriptEntry {
   id: string;
   role: "user" | "assistant" | "system";
   text: string;
   thinking?: string;
+  tools?: ToolRunItem[];
   streaming?: boolean;
   error?: boolean;
+  meta?: TranscriptMeta;
 }
 
 export interface ToolRunItem {
@@ -54,6 +62,8 @@ export interface AiriUiState {
   runStartedAt: number | null;
   lastDurationMs: number | null;
   streamedChars: number;
+  /** Whether thinking blocks and tool runs are expanded in the transcript. */
+  detailsExpanded: boolean;
   /** Highlighted row in the slash-command palette. */
   commandMenuIndex: number;
   /** Whether Escape hid the palette for the current draft. */
@@ -91,6 +101,7 @@ export function createInitialUiState(meta: {
     runStartedAt: null,
     lastDurationMs: null,
     streamedChars: 0,
+    detailsExpanded: false,
     commandMenuIndex: 0,
     commandMenuDismissed: false,
     sessionPicker: null,
@@ -124,6 +135,7 @@ export function resetUiStateForSession(
   state.runStartedAt = null;
   state.lastDurationMs = null;
   state.streamedChars = 0;
+  state.detailsExpanded = false;
   state.commandMenuIndex = 0;
   state.commandMenuDismissed = false;
   state.sessionPicker = null;
@@ -209,6 +221,22 @@ function ensureStreamingAssistantEntry(state: AiriUiState): TranscriptEntry {
   };
   state.entries.push(entry);
   return entry;
+}
+
+function ensureTurnToolsTarget(state: AiriUiState): ToolRunItem[] {
+  const last = state.entries[state.entries.length - 1];
+  const target =
+    last && last.role === "assistant" ? last : ensureStreamingAssistantEntry(state);
+  target.tools ??= [];
+  return target.tools;
+}
+
+function findToolItem(state: AiriUiState, toolCallId: string): ToolRunItem | undefined {
+  for (let i = state.entries.length - 1; i >= 0; i--) {
+    const found = state.entries[i]?.tools?.find((t) => t.toolCallId === toolCallId);
+    if (found) return found;
+  }
+  return state.tools.find((t) => t.toolCallId === toolCallId);
 }
 
 function reconcileCompletedMessage(state: AiriUiState, message: SessionMessage): void {
@@ -358,18 +386,20 @@ export function applySessionEvent(state: AiriUiState, event: AiriSessionEvent): 
       const toolCallId = String(event.toolCallId);
       const toolName = String(event.toolName);
       const argsPreview = formatArgsPreview(event.args as Record<string, unknown> | undefined);
-      const existing = state.tools.find((item) => item.toolCallId === toolCallId);
+      const existing = findToolItem(state, toolCallId);
       if (existing) {
         existing.status = "running";
         existing.argsPreview = argsPreview;
       } else {
-        state.tools.push({
+        const item: ToolRunItem = {
           toolCallId,
           toolName,
           argsPreview,
           status: "running",
           outputPreview: "",
-        });
+        };
+        ensureTurnToolsTarget(state).push(item);
+        state.tools.push(item);
       }
       state.statusDetail = `Running ${toolName}`;
       state.revision++;
@@ -378,7 +408,7 @@ export function applySessionEvent(state: AiriUiState, event: AiriSessionEvent): 
 
     case "tool_execution_update": {
       const toolCallId = String(event.toolCallId);
-      const item = state.tools.find((t) => t.toolCallId === toolCallId);
+      const item = findToolItem(state, toolCallId);
       if (item) {
         item.outputPreview = formatToolPayload(event.partialResult as ToolResultPayload | undefined);
       }
@@ -388,7 +418,7 @@ export function applySessionEvent(state: AiriUiState, event: AiriSessionEvent): 
 
     case "tool_execution_end": {
       const toolCallId = String(event.toolCallId);
-      const item = state.tools.find((t) => t.toolCallId === toolCallId);
+      const item = findToolItem(state, toolCallId);
       const outputPreview = formatToolPayload(event.result as ToolResultPayload | undefined);
       const status = event.isError ? "error" : "done";
       const durationMs = typeof event.durationMs === "number" ? event.durationMs : undefined;
@@ -397,14 +427,16 @@ export function applySessionEvent(state: AiriUiState, event: AiriSessionEvent): 
         item.outputPreview = outputPreview || item.outputPreview;
         item.durationMs = durationMs;
       } else {
-        state.tools.push({
+        const created: ToolRunItem = {
           toolCallId,
           toolName: String(event.toolName ?? "tool"),
           argsPreview: "",
           status,
           outputPreview,
           durationMs,
-        });
+        };
+        ensureTurnToolsTarget(state).push(created);
+        state.tools.push(created);
       }
       state.revision++;
       break;
@@ -485,8 +517,28 @@ export function applySessionEvent(state: AiriUiState, event: AiriSessionEvent): 
       }
       state.phase = "idle";
       state.statusDetail = event.aborted ? "Aborted" : "Ready";
-      for (const entry of state.entries) {
-        if (entry.streaming) entry.streaming = false;
+
+      const durationMs = state.lastDurationMs ?? undefined;
+      const reportedTokens = state.usage?.output ?? state.usage?.totalTokens ?? 0;
+      const approxTokens = reportedTokens > 0 ? reportedTokens : Math.round(state.streamedChars / 4);
+      const tokensPerSec =
+        durationMs && durationMs >= 50 && approxTokens > 0
+          ? approxTokens / (durationMs / 1000)
+          : undefined;
+
+      for (let i = state.entries.length - 1; i >= 0; i--) {
+        const entry = state.entries[i];
+        if (entry?.role === "assistant") {
+          entry.streaming = false;
+          if (!entry.meta) {
+            entry.meta = {
+              model: state.modelLabel,
+              durationMs,
+              tokensPerSec,
+            };
+          }
+          break;
+        }
       }
       state.revision++;
       break;
