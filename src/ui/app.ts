@@ -179,6 +179,7 @@ function buildTranscriptRows(
       const hasThinking = Boolean(entry.thinking);
       const hasRunningTool = tools.some((t) => t.status === "running");
 
+
       if (tools.length > 0 || hasThinking) {
         const isExpanded = state.detailsExpanded || hasRunningTool;
         const summaryParts: string[] = [];
@@ -195,6 +196,7 @@ function buildTranscriptRows(
         });
 
         if (isExpanded) {
+
           if (entry.thinking) {
             const preview =
               entry.thinking.length > 220

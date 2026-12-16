@@ -27,7 +27,7 @@ export interface AiriRuntimeOptions {
   sessionFile?: string;
   /** Keep session strictly in-memory (no JSONL persistence). */
   inMemory?: boolean;
-  /** Enable opt-in codemode + tool_search built-in extensions. */
+  /** Enable codemode + tool_search built-in extensions (default: true). */
   enableCodemode?: boolean;
   /** Enable opt-in MCP server extension (loads ~/.airi/agent/mcp.json). */
   enableMcp?: boolean;
@@ -52,7 +52,7 @@ export interface SessionSummary {
  * - Forces Airi-owned agentDir & sessionDir (~/.airi/agent)
  * - Injects Airi's system prompt via DefaultResourceLoader
  * - Registers Airi's built-in tools (src/engine/tools/)
- * - Opts into codemode, tool_search, and MCP via extensionFactories
+ * - Enables Pi codemode + tool_search by default (and MCP via --mcp)
  * - Rebinds UI event subscriptions whenever a session is replaced
  */
 export class AiriRuntime {
@@ -269,8 +269,9 @@ export class AiriRuntime {
   ): Promise<void> {
     this.detachCurrentSession();
 
+    const codemodeEnabled = this.options.enableCodemode !== false;
     const extensionFactories = [];
-    if (this.options.enableCodemode) {
+    if (codemodeEnabled) {
       extensionFactories.push(
         createCodemodeExtension({ mode: "on" }),
         createToolSearchExtension(),
@@ -283,7 +284,7 @@ export class AiriRuntime {
     const resourceLoader = new DefaultResourceLoader({
       cwd: this.cwd,
       agentDir: this.paths.agentDir,
-      systemPromptOverride: () => buildAiriSystemPrompt(this.cwd),
+      systemPromptOverride: () => buildAiriSystemPrompt(this.cwd, this.paths.agentDir),
       // Prevent upstream ~/.pi/agent or project APPEND_SYSTEM.md from leaking in.
       appendSystemPromptOverride: () => [],
       ...(extensionFactories.length > 0 ? { extensionFactories } : {}),
@@ -291,6 +292,10 @@ export class AiriRuntime {
     await resourceLoader.reload();
 
     const settingsManager = SettingsManager.create(this.cwd, this.paths.agentDir);
+    if (codemodeEnabled) {
+      // Codemode and tool_search are registered inactive by Pi unless enabled in defaultTools.
+      settingsManager.applyOverrides({ defaultTools: ["+codemode", "+tool_search"] });
+    }
 
     const mergedCustomTools = [
       ...builtinAiriTools,

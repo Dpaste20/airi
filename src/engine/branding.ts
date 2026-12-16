@@ -53,7 +53,8 @@ Options:
   -s, --sessions         Interactively pick an existing session for this workspace
   --session <path>       Open a specific session JSONL file
   --cwd <dir>            Target workspace directory (default: current directory)
-  --codemode             Enable codemode and tool_search extensions
+  --codemode             Enable codemode and tool_search extensions (default: on)
+  --no-codemode          Disable codemode and tool_search extensions
   --mcp                  Enable MCP server extension (~/.airi/agent/mcp.json)
   --agent-mcp            Expose Airi's TUI over MCP (tui/agent)
   -v, --version          Print version and exit

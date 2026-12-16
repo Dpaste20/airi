@@ -271,10 +271,10 @@ function reconcileCompletedMessage(state: AiriUiState, message: SessionMessage):
         role: "assistant",
         text: finalText,
         thinking: thinking || undefined,
-        streaming: false,
+            streaming: false,
         error: Boolean(message.errorMessage || message.stopReason === "error"),
       });
-    }
+        }
   }
 }
 
